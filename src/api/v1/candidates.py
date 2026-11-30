@@ -11,6 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.deps import RequireRecruiter, RequireRecruiterWithQuery, get_current_user
 from src.application.cv.use_cases import AnalyzeCVsUseCase, UploadCVsUseCase
 from src.application.hiring_process.progress import sync_process_status
+from src.application.match.eligibility import (
+    MatchDescription,
+    match_candidates_with_profiling,
+    match_description_versions,
+)
 from src.domain.candidate.state_machine import CandidateStateMachine
 from src.domain.hiring_process.rules import HiringProcessRules
 from src.domain.shared.exceptions import BusinessRuleException, NotFoundException
@@ -143,6 +148,14 @@ async def list_candidates(
 ) -> dict:
     repo = CandidateRepository(db)
     pcs = await repo.find_process_candidates(process_id)
+    description = None
+    profiled: set[uuid.UUID] = set()
+    if pcs:
+        description = MatchDescription.from_versions(
+            (await db.scalars(match_description_versions(process_id))).all()
+        )
+        if description and any(description.can_rematch(pc, False) for pc in pcs):
+            profiled = set((await db.scalars(match_candidates_with_profiling(process_id))).all())
 
     # Costo total por candidato en este proceso, en una sola query (evita N+1).
     cost_result = await db.execute(
@@ -153,8 +166,11 @@ async def list_candidates(
     cost_by_candidate = {cid: float(cost) for cid, cost in cost_result.all()}
 
     candidates = []
+    rematch_eligible = 0
     for rank, pc in enumerate(pcs, start=1):
         explanation = pc.match_explanation or {}
+        if description and description.can_rematch(pc, pc.id in profiled):
+            rematch_eligible += 1
         entry = {
             "rank": rank,
             "process_candidate_id": str(pc.id),
@@ -165,6 +181,8 @@ async def list_candidates(
             "status": pc.status,
             "match_percentage": float(pc.match_percentage),
             "match_category": pc.match_category,
+            "match_jd_version": pc.match_jd_version,
+            "match_freshness": description.freshness(pc) if description else None,
             "whatsapp_consent": pc.effective_whatsapp_consent_status,
             "normalized_cv_url": (
                 pc.cv_version.normalized_file_url_es or pc.cv_version.normalized_file_url
@@ -192,6 +210,12 @@ async def list_candidates(
         "process_id": str(process_id),
         "total": len(candidates),
         "candidates": candidates,
+        "match_review": {
+            "jd_version": description.active.version,
+            "eligible": rematch_eligible,
+        }
+        if description
+        else None,
     }
 
 
