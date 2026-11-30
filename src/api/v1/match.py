@@ -1,42 +1,55 @@
+import logging
 import uuid
+from collections.abc import Sequence
+from typing import Literal
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.api.deps import RequireRecruiter, get_current_user
 from src.application.hiring_process.progress import sync_process_status
-from src.domain.shared.exceptions import BusinessRuleException, NotFoundException
+from src.application.match.eligibility import (
+    MatchDescription,
+    match_candidates_with_profiling,
+    match_description_versions,
+)
+from src.domain.shared.exceptions import (
+    BusinessRuleException,
+    ConflictException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from src.infrastructure.db.database import get_db
 from src.infrastructure.db.models import (
     CandidateStatus,
     HiringProcess,
+    ProcessCandidate,
     ProcessStatus,
     User,
 )
 
 router = APIRouter(prefix="/processes", tags=["Match"])
+logger = logging.getLogger(__name__)
+
+
+class RematchRequest(BaseModel):
+    mode: Literal["rematch"]
+    jd_version: int = Field(ge=1)
 
 
 @router.post("/{process_id}/match")
 async def trigger_match(
     process_id: uuid.UUID,
+    body: RematchRequest | None = None,
     current_user: User = RequireRecruiter,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     from src.infrastructure.workers.tasks.run_match import run_match
 
-    result = await db.execute(
-        select(HiringProcess)
-        .where(HiringProcess.id == process_id)
-        .options(
-            selectinload(HiringProcess.job_descriptions),
-            selectinload(HiringProcess.process_candidates),
-        )
-    )
-    process: HiringProcess | None = result.scalar_one_or_none()
-
+    process = await db.get(HiringProcess, process_id)
     if not process:
         raise NotFoundException("Proceso no encontrado")
 
@@ -47,12 +60,37 @@ async def trigger_match(
         )
 
     # RB-001
-    if not process.job_descriptions:
+    description = MatchDescription.from_versions(
+        (await db.scalars(match_description_versions(process_id))).all()
+    )
+    if not description:
         raise BusinessRuleException("RB-001: El proceso no tiene una Job Description activa")
 
-    eligible = [
-        pc for pc in process.process_candidates if pc.status == CandidateStatus.MATCH_PENDING.value
-    ]
+    jd_version = description.active.version
+    if body and body.jd_version != jd_version:
+        raise ConflictException(
+            "La descripción cambió. Revisa la nueva versión y vuelve a intentar."
+        )
+
+    candidates = select(ProcessCandidate).where(ProcessCandidate.process_id == process_id)
+    eligible: Sequence[uuid.UUID]
+    if body:
+        profiled = set((await db.scalars(match_candidates_with_profiling(process_id))).all())
+        matched = (
+            await db.scalars(
+                candidates.where(ProcessCandidate.status == CandidateStatus.MATCHED.value)
+                .options(selectinload(ProcessCandidate.cv_version))
+            )
+        ).all()
+        eligible = [pc.id for pc in matched if description.can_rematch(pc, pc.id in profiled)]
+    else:
+        eligible = (
+            await db.scalars(
+                candidates.with_only_columns(ProcessCandidate.id).where(
+                    ProcessCandidate.status == CandidateStatus.MATCH_PENDING.value
+                )
+            )
+        ).all()
 
     if not eligible:
         await sync_process_status(db, process_id)
@@ -60,28 +98,40 @@ async def trigger_match(
         return {
             "process_id": str(process_id),
             "queued": 0,
-            "message": "No hay candidatos con estado MATCH_PENDING para procesar",
+            "message": (
+                "No hay candidatos disponibles para volver a hacer match"
+                if body
+                else "No hay candidatos pendientes de match"
+            ),
         }
 
     await db.commit()
 
     task_ids = []
-    for pc in eligible:
-        task = run_match.delay(
-            process_candidate_id=str(pc.id),
-            process_id=str(process_id),
-        )
+    for candidate_id in eligible:
+        try:
+            if body:
+                task = run_match.delay(str(candidate_id), str(process_id), jd_version, True)
+            else:
+                task = run_match.delay(str(candidate_id), str(process_id))
+        except Exception:
+            logger.exception("No se pudo publicar el match de %s", candidate_id)
+            continue
         task_ids.append(
             {
-                "process_candidate_id": str(pc.id),
+                "process_candidate_id": str(candidate_id),
                 "task_id": task.id,
             }
         )
+
+    if not task_ids:
+        raise ServiceUnavailableException("No se pudo iniciar el match. Vuelve a intentarlo.")
 
     return {
         "process_id": str(process_id),
         "queued": len(task_ids),
         "tasks": task_ids,
+        "failed": len(eligible) - len(task_ids),
     }
 
 

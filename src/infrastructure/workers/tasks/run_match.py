@@ -7,14 +7,17 @@ Guarda match_percentage, match_explanation (breakdown JSONB) y match_category.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 
 from openai import OpenAI
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, exists, func, select
 from sqlalchemy.orm import selectinload, sessionmaker
 
 from src.application.hiring_process.progress import sync_process_status_sync
+from src.application.match.eligibility import MatchDescription, match_description_versions
 from src.config import settings
+from src.domain.candidate.state_machine import CandidateStateMachine
 from src.domain.match.value_objects import MatchThresholds, MatchWeights
 from src.infrastructure.ai.model_compat import DEFAULT_OPENAI_MODEL, chat_completion_options
 from src.infrastructure.ai.prompts import build_match_messages
@@ -27,10 +30,21 @@ from src.infrastructure.costs import (
     extract_openai_usage,
     record_cost_sync,
 )
+from src.infrastructure.db.models import (
+    CandidateStatus,
+    HiringProcess,
+    MatchCategory,
+    OperationType,
+    ProcessCandidate,
+    ProcessStatus,
+    ProfilingRun,
+)
 from src.infrastructure.workers.celery_app import celery_app
 
 _engine = create_engine(settings.database_url_sync)
 _SyncSession = sessionmaker(bind=_engine)
+logger = logging.getLogger(__name__)
+
 
 def _get_openai() -> OpenAI:
     return OpenAI(api_key=settings.openai_api_key)
@@ -77,76 +91,69 @@ def _call_openai_match(
 def execute_match(
     process_candidate_id: str,
     process_id: str,
+    *,
+    claim_id: uuid.UUID,
+    jd_version: int | None = None,
+    rematch: bool = False,
 ) -> dict:
-    from src.infrastructure.db.models import (
-        CandidateStatus,
-        HiringProcess,
-        JobDescription,
-        MatchCategory,
-        OperationType,
-        ProcessCandidate,
-    )
-
     pc_uuid = uuid.UUID(process_candidate_id)
     proc_uuid = uuid.UUID(process_id)
 
     with _SyncSession() as db:
-        # Cargar la postulación con su identidad y la versión concreta de CV.
-        pc: ProcessCandidate = db.execute(
+        pc = db.scalar(
             select(ProcessCandidate)
-            .where(ProcessCandidate.id == pc_uuid)
-            .options(
-                selectinload(ProcessCandidate.candidate),
-                selectinload(ProcessCandidate.cv_version),
+            .where(
+                ProcessCandidate.id == pc_uuid,
+                ProcessCandidate.process_id == proc_uuid,
             )
-        ).scalar_one_or_none()
+            .options(selectinload(ProcessCandidate.cv_version))
+            .with_for_update()
+        )
 
         if not pc:
-            return {"error": "ProcessCandidate not found"}
+            return {"skipped": "Postulación no encontrada en el proceso"}
+        expected_status = CandidateStatus.MATCHED if rematch else CandidateStatus.MATCH_PENDING
+        if pc.status != expected_status:
+            return {"skipped": f"La postulación está en estado {pc.status}"}
 
-        # Guard against double-dispatch (por doble click o reintento del endpoint manual)
-        if pc.status not in (CandidateStatus.MATCH_PENDING.value,):
-            return {"skipped": f"Candidate already in status {pc.status}"}
+        process = db.get(HiringProcess, proc_uuid)
+        if not process:
+            return {"skipped": "Proceso no encontrado"}
+        if process.status in (ProcessStatus.CLOSED, ProcessStatus.ARCHIVED):
+            return {"skipped": "El proceso está cerrado o archivado"}
 
-        # Claim immediately so a concurrent bulk trigger skips this candidate
-        pc.status = CandidateStatus.MATCH_PROCESSING.value
-        db.flush()
+        description = MatchDescription.from_versions(
+            db.scalars(match_description_versions(proc_uuid)).all()
+        )
+        if description is None:
+            return {"skipped": "El proceso necesita una descripción del cargo"}
+        active_jd = description.active
+        if jd_version is not None and jd_version != active_jd.version:
+            return {"skipped": "La descripción del cargo cambió antes de iniciar el match"}
+        evaluated_version = active_jd.version
+        jd_text = active_jd.jd_raw_text
+
+        cv_version = pc.cv_version
+        if not cv_version or not cv_version.normalized_cv:
+            return {"skipped": "El CV de la postulación aún no está analizado"}
+        normalized_cv = cv_version.normalized_cv
+        if rematch:
+            has_profiling = db.scalar(
+                select(exists().where(ProfilingRun.process_candidate_id == pc.id))
+            )
+            if not description.can_rematch(pc, bool(has_profiling)):
+                return {"skipped": "La postulación no necesita o no admite un nuevo match"}
+            pc.status = CandidateStateMachine.transition(
+                expected_status, CandidateStatus.MATCH_PENDING
+            )
+
+        pc.status = CandidateStateMachine.transition(
+            CandidateStatus(pc.status), CandidateStatus.MATCH_PROCESSING
+        )
+        pc.match_claim_id = claim_id
         db.commit()
         sync_process_status_sync(db, proc_uuid)
         db.commit()
-
-        candidate = pc.candidate
-        cv_version = pc.cv_version
-
-        # RB-002: CV debe estar procesado
-        if not cv_version or not cv_version.normalized_cv:
-            pc.status = CandidateStatus.MATCH_PENDING.value
-            sync_process_status_sync(db, proc_uuid)
-            db.commit()
-            return {"error": "CV version not yet processed — normalized_cv is empty"}
-
-        # Cargar proceso con JD activa (la de mayor versión)
-        process: HiringProcess = db.execute(
-            select(HiringProcess)
-            .where(HiringProcess.id == proc_uuid)
-            .options(selectinload(HiringProcess.job_descriptions))
-        ).scalar_one_or_none()
-
-        if not process:
-            pc.status = CandidateStatus.MATCH_PENDING.value
-            db.commit()
-            return {"error": "Process not found"}
-
-        # RB-001: debe existir una JD
-        jds = sorted(process.job_descriptions, key=lambda j: j.version, reverse=True)
-        if not jds:
-            pc.status = CandidateStatus.MATCH_PENDING.value
-            sync_process_status_sync(db, proc_uuid)
-            db.commit()
-            return {"error": "RB-001: No active Job Description for this process"}
-
-        active_jd: JobDescription = jds[0]
-        jd_text = active_jd.jd_raw_text
 
         # Obtener pesos: override del proceso > default global
         if process.match_weights_override:
@@ -176,7 +183,7 @@ def execute_match(
             reasoning_tokens,
             response_id,
         ) = _call_openai_match(
-            normalized_cv=cv_version.normalized_cv,
+            normalized_cv=normalized_cv,
             jd_text=jd_text,
             weights=weights,
             thresholds=thresholds.to_dict(),
@@ -197,7 +204,7 @@ def execute_match(
             record_cost_sync(
                 cost_db,
                 process_id=proc_uuid,
-                candidate_id=candidate.id,
+                candidate_id=pc.candidate_id,
                 user_id=process.recruiter_id,
                 operation_type=OperationType.CV_MATCH.value,
                 provider="OPENAI",
@@ -220,11 +227,20 @@ def execute_match(
         # con exactitud, sin depender de que el modelo aplique bien la regla del prompt.
         match_category = MatchCategory(thresholds.category_for(overall_score))
 
-        # Guardar resultado
+        db.refresh(pc, with_for_update=True)
+        if pc.status != CandidateStatus.MATCH_PROCESSING or pc.match_claim_id != claim_id:
+            return {"skipped": "La postulación cambió durante el match"}
+        db.refresh(process, with_for_update=True)
+
+        # El resultado conserva la versión leída antes de llamar al proveedor.
         pc.match_percentage = round(overall_score, 2)
         pc.match_category = match_category.value
         pc.match_explanation = match_result
-        pc.status = CandidateStatus.MATCHED.value
+        pc.match_jd_version = evaluated_version
+        pc.match_claim_id = None
+        pc.status = CandidateStateMachine.transition(
+            CandidateStatus(pc.status), CandidateStatus.MATCHED
+        )
 
         db.flush()
 
@@ -269,7 +285,7 @@ def execute_match(
 
         return {
             "process_candidate_id": process_candidate_id,
-            "candidate_id": str(candidate.id),
+            "candidate_id": str(pc.candidate_id),
             "overall_score": overall_score,
             "match_category": match_category.value,
             "status": "MATCHED",
@@ -289,20 +305,38 @@ def run_match(
     self,
     process_candidate_id: str,
     process_id: str,
+    jd_version: int | None = None,
+    rematch: bool = False,
 ) -> dict:
-    from src.infrastructure.db.models import CandidateStatus, ProcessCandidate
-
+    claim_id = uuid.uuid4()
     try:
-        return execute_match(process_candidate_id, process_id)
+        return execute_match(
+            process_candidate_id,
+            process_id,
+            claim_id=claim_id,
+            jd_version=jd_version,
+            rematch=rematch,
+        )
     except Exception as exc:
-        pc_uuid = uuid.UUID(process_candidate_id)
         with _SyncSession() as db:
             try:
-                pc = db.get(ProcessCandidate, pc_uuid)
+                pc = db.scalar(
+                    select(ProcessCandidate)
+                    .where(
+                        ProcessCandidate.id == uuid.UUID(process_candidate_id),
+                        ProcessCandidate.match_claim_id == claim_id,
+                        ProcessCandidate.status == CandidateStatus.MATCH_PROCESSING,
+                    )
+                    .with_for_update()
+                )
                 if pc:
-                    pc.status = CandidateStatus.MATCH_PENDING.value
-                    sync_process_status_sync(db, uuid.UUID(process_id))
+                    pc.status = CandidateStateMachine.transition(
+                        CandidateStatus(pc.status),
+                        CandidateStatus.MATCHED if rematch else CandidateStatus.MATCH_PENDING,
+                    )
+                    pc.match_claim_id = None
+                    sync_process_status_sync(db, pc.process_id)
                     db.commit()
             except Exception:
-                pass
+                logger.exception("No se pudo liberar el match de %s", process_candidate_id)
         raise self.retry(exc=exc)

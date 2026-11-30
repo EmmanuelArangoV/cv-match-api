@@ -472,6 +472,8 @@ class ProcessCandidate(Base):
     match_percentage: Mapped[float] = mapped_column(DECIMAL(5, 2), nullable=False, default=0.00)
     match_category: Mapped[MatchCategory | None] = mapped_column(String(20), nullable=True)
     match_explanation: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    match_jd_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    match_claim_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     # WhatsApp consent
     whatsapp_consent_status: Mapped[WhatsAppConsentStatus] = mapped_column(
